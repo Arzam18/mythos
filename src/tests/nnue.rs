@@ -712,3 +712,140 @@ fn simd_l2_l3_match_scalar() {
         }
     }
 }
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[test]
+fn neon_pairwise_matches_scalar() {
+    use crate::nnue::network::{pairwise_int_neon, pairwise_int_scalar};
+    use crate::nnue::HL;
+
+    let fens = UPDATE_FENS
+        .iter()
+        .copied()
+        .chain(HM_PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+        .chain([STARTPOS, "8/8/8/8/8/8/4P3/4K2k w - - 0 1"]);
+
+    for fen in fens {
+        let board = Board::from_fen(fen).expect(fen);
+        for color in Color::ALL {
+            let acc = refresh(&NETWORK, &board, color);
+            let mut scalar = [0u8; HL / 2];
+            let mut neon = [0u8; HL / 2];
+            pairwise_int_scalar(&acc, &mut scalar);
+            pairwise_int_neon(&acc, &mut neon);
+            assert_eq!(scalar, neon, "{fen}: NEON pairwise activation differs for {color}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[test]
+fn neon_l1_matches_scalar() {
+    use crate::nnue::network::{l1_int_neon, l1_int_scalar, pairwise_int};
+    use crate::nnue::HL;
+
+    let fens = UPDATE_FENS
+        .iter()
+        .copied()
+        .chain(HM_PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+        .chain([STARTPOS, "8/8/8/8/8/8/4P3/4K2k w - - 0 1"]);
+
+    for fen in fens {
+        let board = Board::from_fen(fen).expect(fen);
+        let mut input = [0u8; HL];
+        pairwise_int(&refresh(&NETWORK, &board, board.stm()), &mut input[..HL / 2]);
+        pairwise_int(&refresh(&NETWORK, &board, !board.stm()), &mut input[HL / 2..]);
+
+        for bucket in 0..OUTPUT_BUCKETS {
+            let scalar = l1_int_scalar(&NETWORK, &input, bucket);
+            let neon = l1_int_neon(&NETWORK, &input, bucket);
+            assert!(
+                scalar.iter().zip(&neon).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{fen}: NEON L1 disagreed with scalar in bucket {bucket}: {scalar:?} vs {neon:?}",
+            );
+        }
+    }
+
+    for value in [0u8, 127u8] {
+        let input = [value; HL];
+        for bucket in 0..OUTPUT_BUCKETS {
+            let scalar = l1_int_scalar(&NETWORK, &input, bucket);
+            let neon = l1_int_neon(&NETWORK, &input, bucket);
+            assert!(scalar.iter().zip(&neon).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[test]
+fn dotprod_l1_matches_scalar() {
+    use crate::nnue::network::{l1_int_dotprod, l1_int_scalar, pairwise_int};
+    use crate::nnue::HL;
+
+    let fens = UPDATE_FENS
+        .iter()
+        .copied()
+        .chain(HM_PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+        .chain([STARTPOS, "8/8/8/8/8/8/4P3/4K2k w - - 0 1"]);
+
+    for fen in fens {
+        let board = Board::from_fen(fen).expect(fen);
+        let mut input = [0u8; HL];
+        pairwise_int(&refresh(&NETWORK, &board, board.stm()), &mut input[..HL / 2]);
+        pairwise_int(&refresh(&NETWORK, &board, !board.stm()), &mut input[HL / 2..]);
+
+        for bucket in 0..OUTPUT_BUCKETS {
+            let scalar = l1_int_scalar(&NETWORK, &input, bucket);
+            let dotprod = l1_int_dotprod(&NETWORK, &input, bucket);
+            assert!(
+                scalar.iter().zip(&dotprod).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{fen}: DotProd L1 disagreed with scalar in bucket {bucket}: {scalar:?} vs {dotprod:?}",
+            );
+        }
+    }
+
+    // The highest generated pairwise activation is 127; exercise that signed-byte limit to
+    // prove the signed-byte interpretation remains valid at its upper bound.
+    for value in [0u8, 127u8] {
+        let input = [value; HL];
+        for bucket in 0..OUTPUT_BUCKETS {
+            let scalar = l1_int_scalar(&NETWORK, &input, bucket);
+            let dotprod = l1_int_dotprod(&NETWORK, &input, bucket);
+            assert!(scalar.iter().zip(&dotprod).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[test]
+fn neon_l2_l3_match_scalar() {
+    use crate::nnue::network::{l1_int, l2_neon, l2_scalar, l3_neon, l3_scalar, pairwise_int};
+    use crate::nnue::HL;
+
+    let fens = UPDATE_FENS
+        .iter()
+        .copied()
+        .chain(HM_PAIRS.iter().flat_map(|&(a, b)| [a, b]))
+        .chain([STARTPOS, "8/8/8/8/8/8/4P3/4K2k w - - 0 1"]);
+
+    for fen in fens {
+        let board = Board::from_fen(fen).expect(fen);
+        let mut input = [0u8; HL];
+        pairwise_int(&refresh(&NETWORK, &board, board.stm()), &mut input[..HL / 2]);
+        pairwise_int(&refresh(&NETWORK, &board, !board.stm()), &mut input[HL / 2..]);
+
+        for bucket in 0..OUTPUT_BUCKETS {
+            let h1 = l1_int(&NETWORK, &input, bucket);
+            let scalar_l2 = l2_scalar(&NETWORK, &h1, bucket);
+            let neon_l2 = l2_neon(&NETWORK, &h1, bucket);
+            assert!(
+                scalar_l2.iter().zip(&neon_l2).all(|(a, b)| (a - b).abs() <= 1e-5),
+                "{fen}: NEON L2 disagreed with scalar in bucket {bucket}",
+            );
+
+            let scalar_l3 = l3_scalar(&NETWORK, &scalar_l2, bucket);
+            let neon_l3 = l3_neon(&NETWORK, &neon_l2, bucket);
+            assert!((scalar_l3 - neon_l3).abs() <= 1e-4, "{fen}: NEON L3 disagreed with scalar in bucket {bucket}");
+        }
+    }
+}
