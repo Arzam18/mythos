@@ -126,11 +126,18 @@ pub fn evaluate(net: &Network, us: &Accumulator, them: &Accumulator, bucket: usi
 
 #[inline]
 pub(crate) fn pairwise_int(acc: &Accumulator, out: &mut [u8]) {
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         pairwise_int_avx2(acc, out)
     }
-    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        pairwise_int_neon(acc, out)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         pairwise_int_scalar(acc, out)
     }
@@ -182,16 +189,146 @@ pub fn pairwise_int_avx2(acc: &Accumulator, out: &mut [u8]) {
     }
 }
 
+/// AArch64 NEON pairwise activation. Products are widened to i32 before
+/// shifting because 255 * 255 does not fit in a signed i16.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub fn pairwise_int_neon(acc: &Accumulator, out: &mut [u8]) {
+    use std::arch::aarch64::*;
+
+    assert_eq!(out.len(), HL / 2);
+    unsafe {
+        let values = acc.as_slice().as_ptr();
+        let zero = vdupq_n_s16(0);
+        let upper = vdupq_n_s16(QA);
+
+        for i in (0..HL / 2).step_by(8) {
+            let a = vminq_s16(vmaxq_s16(vld1q_s16(values.add(i)), zero), upper);
+            let b = vminq_s16(vmaxq_s16(vld1q_s16(values.add(i + HL / 2)), zero), upper);
+            let low = vshrq_n_s32::<9>(vmull_s16(vget_low_s16(a), vget_low_s16(b)));
+            let high = vshrq_n_s32::<9>(vmull_s16(vget_high_s16(a), vget_high_s16(b)));
+            let low = vmovn_u32(vreinterpretq_u32_s32(low));
+            let high = vmovn_u32(vreinterpretq_u32_s32(high));
+            let packed = vmovn_u16(vcombine_u16(low, high));
+            vst1_u8(out.as_mut_ptr().add(i), packed);
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn l1_int(net: &Network, input: &[u8; HL], bucket: usize) -> [f32; L2_IN] {
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         l1_int_avx2(net, input, bucket)
     }
-    #[cfg(not(target_feature = "avx2"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    {
+        l1_int_dotprod(net, input, bucket)
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "dotprod"), target_feature = "neon"))]
+    {
+        l1_int_neon(net, input, bucket)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(target_arch = "aarch64", not(target_feature = "dotprod"), target_feature = "neon")
+    )))]
     {
         l1_int_scalar(net, input, bucket)
     }
+}
+
+/// Portable AArch64 NEON int8 x int8 first-layer kernel for devices without
+/// FEAT_DotProd. The NNUE pairwise activation is bounded to 0..=127, so the
+/// unsigned input bytes can be consumed as positive signed bytes.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub fn l1_int_neon(net: &Network, input: &[u8; HL], bucket: usize) -> [f32; L2_IN] {
+    use std::arch::aarch64::*;
+
+    debug_assert!(input.iter().all(|&x| x <= 127));
+    let weights = &net.l1_weights[bucket];
+    let mut nnz = [0u16; HL / 4];
+    let count = find_nnz_scalar(input, &mut nnz);
+    let mut output = [0f32; L2_IN];
+
+    unsafe {
+        for i in 0..L1 {
+            let mut sums = vdupq_n_s32(0);
+            for &chunk in &nnz[..count] {
+                let c = chunk as usize;
+                let x = input.as_ptr().add(c * 4).cast::<u32>().read_unaligned();
+                let w = weights[c].as_ptr().add(i * 4).cast::<u32>().read_unaligned();
+                let products = vmull_s8(vcreate_s8(u64::from(x)), vcreate_s8(u64::from(w)));
+                sums = vaddq_s32(sums, vpaddlq_s16(products));
+            }
+            let sum = vaddvq_s32(sums) as f32 * L1_SCALE + net.l1_bias[bucket][i];
+            let clipped = crelu(sum);
+            output[i] = clipped;
+            output[i + L1] = screlu(sum);
+        }
+    }
+
+    output
+}
+
+/// Signed-int8 DotProd kernel for the NNUE first layer. Each SDOT lane maps
+/// to one output neuron; the 4-byte activation group is broadcast four times.
+/// This is exact because pairwise_int produces values no greater than 127.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline]
+pub fn l1_int_dotprod(net: &Network, input: &[u8; HL], bucket: usize) -> [f32; L2_IN] {
+    use std::arch::aarch64::*;
+    use std::arch::asm;
+
+    debug_assert!(input.iter().all(|&x| x <= 127));
+    const OUTPUT_GROUPS: usize = L1 / 4;
+    let weights = &net.l1_weights[bucket];
+    let mut nnz = [0u16; HL / 4];
+    let count = find_nnz_scalar(input, &mut nnz);
+    let mut accumulators = [vdupq_n_s32(0); OUTPUT_GROUPS];
+    let mut output = [0f32; L2_IN];
+
+    unsafe {
+        for &chunk in &nnz[..count] {
+            let c = chunk as usize;
+            let x_word = input.as_ptr().add(c * 4).cast::<u32>().read_unaligned();
+            let x = vreinterpretq_s8_u32(vdupq_n_u32(x_word));
+
+            for group in 0..OUTPUT_GROUPS {
+                let w = vld1q_s8(weights[c].as_ptr().add(group * 16));
+                let mut acc = accumulators[group];
+                asm!(
+                    "sdot {acc}.4s, {lhs}.16b, {rhs}.16b",
+                    acc = inout(vreg) acc,
+                    lhs = in(vreg) x,
+                    rhs = in(vreg) w,
+                    options(pure, nomem, nostack)
+                );
+                accumulators[group] = acc;
+            }
+        }
+
+        for group in 0..OUTPUT_GROUPS {
+            let sums = accumulators[group];
+            let lane_sums = [
+                vgetq_lane_s32::<0>(sums),
+                vgetq_lane_s32::<1>(sums),
+                vgetq_lane_s32::<2>(sums),
+                vgetq_lane_s32::<3>(sums),
+            ];
+            for lane in 0..4 {
+                let i = group * 4 + lane;
+                let sum = lane_sums[lane] as f32 * L1_SCALE + net.l1_bias[bucket][i];
+                let clipped = crelu(sum);
+                output[i] = clipped;
+                output[i + L1] = screlu(sum);
+            }
+        }
+    }
+
+    output
 }
 
 pub fn l1_int_scalar(net: &Network, input: &[u8; HL], bucket: usize) -> [f32; L2_IN] {
@@ -337,14 +474,41 @@ unsafe fn dpbusd(acc: std::arch::x86_64::__m256i, x: std::arch::x86_64::__m256i,
 
 #[inline]
 fn l2(net: &Network, input: &[f32; L2_IN], bucket: usize) -> [f32; L2] {
-    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     {
         l2_avx2(net, input, bucket)
     }
-    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        l2_neon(net, input, bucket)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         l2_scalar(net, input, bucket)
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub fn l2_neon(net: &Network, input: &[f32; L2_IN], bucket: usize) -> [f32; L2] {
+    use std::arch::aarch64::*;
+
+    let mut output = [0f32; L2];
+    unsafe {
+        for i in 0..L2 {
+            let mut sum = vdupq_n_f32(0.0);
+            for j in (0..L2_IN).step_by(4) {
+                let x = vld1q_f32(input.as_ptr().add(j));
+                let w = vld1q_f32(net.l2_weights[bucket][i].as_ptr().add(j));
+                sum = vfmaq_f32(sum, x, w);
+            }
+            output[i] = screlu(vaddvq_f32(sum) + net.l2_bias[bucket][i]);
+        }
+    }
+    output
 }
 
 pub fn l2_scalar(net: &Network, input: &[f32; L2_IN], bucket: usize) -> [f32; L2] {
@@ -409,11 +573,18 @@ pub fn l2_avx2(net: &Network, input: &[f32; L2_IN], bucket: usize) -> [f32; L2] 
 
 #[inline]
 fn l3(net: &Network, input: &[f32; L2], bucket: usize) -> f32 {
-    #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
     {
         l3_avx2(net, input, bucket)
     }
-    #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        l3_neon(net, input, bucket)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     {
         l3_scalar(net, input, bucket)
     }
@@ -468,6 +639,22 @@ unsafe fn hsum_ps(v: std::arch::x86_64::__m256) -> f32 {
         let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
         let s = _mm_add_ss(s, _mm_movehdup_ps(s));
         _mm_cvtss_f32(s)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub fn l3_neon(net: &Network, input: &[f32; L2], bucket: usize) -> f32 {
+    use std::arch::aarch64::*;
+
+    unsafe {
+        let mut sum = vdupq_n_f32(0.0);
+        for i in (0..L2).step_by(4) {
+            let x = vld1q_f32(input.as_ptr().add(i));
+            let w = vld1q_f32(net.l3_weights[bucket].as_ptr().add(i));
+            sum = vfmaq_f32(sum, x, w);
+        }
+        vaddvq_f32(sum) + net.l3_bias[bucket]
     }
 }
 
