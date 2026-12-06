@@ -287,10 +287,13 @@ pub fn l1_int_dotprod(net: &Network, input: &[u8; HL], bucket: usize) -> [f32; L
     let weights = &net.l1_weights[bucket];
     let mut nnz = [0u16; HL / 4];
     let count = find_nnz_scalar(input, &mut nnz);
-    let mut accumulators = [vdupq_n_s32(0); OUTPUT_GROUPS];
     let mut output = [0f32; L2_IN];
 
     unsafe {
+        // Rust requires NEON intrinsics to be called from an unsafe context,
+        // even when the target is compiled with +neon,+dotprod.
+        let mut accumulators = [vdupq_n_s32(0); OUTPUT_GROUPS];
+
         for &chunk in &nnz[..count] {
             let c = chunk as usize;
             let x_word = input.as_ptr().add(c * 4).cast::<u32>().read_unaligned();
