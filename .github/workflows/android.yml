@@ -1,0 +1,132 @@
+name: Android ARM64 Builds
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mythos-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-arm64:
+    name: Build ARM64 NEON and DotProd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_NDK_VERSION: 27.2.12479018
+      ANDROID_API: 24
+      RUST_TARGET: aarch64-linux-android
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Android SDK and NDK r27c
+        uses: android-actions/setup-android@v4
+
+      - name: Install NDK and Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+          rustup toolchain install stable --profile minimal --target "${RUST_TARGET}"
+          rustup default stable
+          rustc --version
+          cargo --version
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run host correctness tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the portable scalar implementation separately from the ARM variants.
+          export RUSTFLAGS="-C target-cpu=x86-64"
+          cargo test --release --locked -p mythos
+
+      - name: Configure Android linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang"
+          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "mythos") | .version')"
+          test -n "$VERSION"
+          echo "MYTHOS_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_TOOLCHAIN=${TOOLCHAIN}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Build and verify Android ARM64 NEON
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C target-cpu=generic -C target-feature=+neon,-dotprod -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          TARGET_DIR="target/android-arm64-neon"
+          cargo test --release --locked -p mythos --no-run --target "${RUST_TARGET}" --target-dir "${TARGET_DIR}"
+          cargo build --release --locked --bin mythos --target "${RUST_TARGET}" --target-dir "${TARGET_DIR}"
+          mkdir -p artifacts
+          cp "${TARGET_DIR}/${RUST_TARGET}/release/mythos" "artifacts/mythos-${MYTHOS_VERSION}-android-arm64-neon"
+          BIN="artifacts/mythos-${MYTHOS_VERSION}-android-arm64-neon"
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -h "$BIN" | tee /tmp/neon-elf-header.txt
+          grep -q 'AArch64' /tmp/neon-elf-header.txt
+          grep -q 'DYN' /tmp/neon-elf-header.txt
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -lW "$BIN" > /tmp/neon-program-headers.txt
+          grep -q '/system/bin/linker64' /tmp/neon-program-headers.txt
+          awk '$1 == "LOAD" { n++; if ($NF != "0x4000") bad=1 } END { if (n == 0 || bad) exit 1 }' /tmp/neon-program-headers.txt
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -dW "$BIN" > /tmp/neon-dynamic.txt
+          if grep -qi 'libc++_shared' /tmp/neon-dynamic.txt; then
+            echo 'Unexpected libc++_shared dependency' >&2
+            exit 1
+          fi
+          "${ANDROID_TOOLCHAIN}/llvm-objdump" -d "$BIN" > /tmp/neon-disassembly.txt
+          grep -Eq '\b(smull|umull|smlal|umlal)\b' /tmp/neon-disassembly.txt
+          if grep -Eq '\bsdot\b' /tmp/neon-disassembly.txt; then
+            echo 'Baseline NEON artifact unexpectedly contains SDOT instructions' >&2
+            exit 1
+          fi
+
+      - name: Build and verify Android ARM64 DotProd
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C target-cpu=generic -C target-feature=+neon,+dotprod -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          TARGET_DIR="target/android-arm64-dotprod"
+          cargo test --release --locked -p mythos --no-run --target "${RUST_TARGET}" --target-dir "${TARGET_DIR}"
+          cargo build --release --locked --bin mythos --target "${RUST_TARGET}" --target-dir "${TARGET_DIR}"
+          mkdir -p artifacts
+          cp "${TARGET_DIR}/${RUST_TARGET}/release/mythos" "artifacts/mythos-${MYTHOS_VERSION}-android-arm64-dotprod"
+          BIN="artifacts/mythos-${MYTHOS_VERSION}-android-arm64-dotprod"
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -h "$BIN" | tee /tmp/dotprod-elf-header.txt
+          grep -q 'AArch64' /tmp/dotprod-elf-header.txt
+          grep -q 'DYN' /tmp/dotprod-elf-header.txt
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -lW "$BIN" > /tmp/dotprod-program-headers.txt
+          grep -q '/system/bin/linker64' /tmp/dotprod-program-headers.txt
+          awk '$1 == "LOAD" { n++; if ($NF != "0x4000") bad=1 } END { if (n == 0 || bad) exit 1 }' /tmp/dotprod-program-headers.txt
+          "${ANDROID_TOOLCHAIN}/llvm-readelf" -dW "$BIN" > /tmp/dotprod-dynamic.txt
+          if grep -qi 'libc++_shared' /tmp/dotprod-dynamic.txt; then
+            echo 'Unexpected libc++_shared dependency' >&2
+            exit 1
+          fi
+          "${ANDROID_TOOLCHAIN}/llvm-objdump" -d "$BIN" > /tmp/dotprod-disassembly.txt
+          grep -Eq '\bsdot\b' /tmp/dotprod-disassembly.txt || {
+            echo 'DotProd artifact contains no SDOT instruction' >&2
+            exit 1
+          }
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum artifacts/* | tee artifacts/SHA256SUMS
+
+      - name: Upload Android engine binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mythos-Android-ARM64-NEON-and-DotProd
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 90
