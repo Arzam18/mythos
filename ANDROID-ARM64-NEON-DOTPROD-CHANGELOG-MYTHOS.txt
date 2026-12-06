@@ -1,0 +1,24 @@
+Mythos 2.0.0 — Android ARM64 NEON + DotProd port
+
+Source audit
+- The existing engine had AVX2/AVX-VNNI NNUE kernels on x86-64, but no AArch64 NEON or ARM DotProd path.
+- The first NNUE layer stores signed int8 weights. The pairwise activation computes (a*b)>>9 after clamping each i16 accumulator to 0..255; its maximum output is floor(255*255/512) = 127.
+- Because the input activation range is 0..127, signed SDOT computes the same products as the existing unsigned-byte x signed-byte AVX-VNNI operation. No zero-point correction is needed.
+
+Changes
+- Added AArch64 NEON pairwise activation with widened i16-to-i32 multiplication, preserving exact integer results.
+- Added a portable NEON int8 first-layer kernel for AArch64 devices without DotProd.
+- Added a separate signed-int8 SDOT first-layer kernel for AArch64 devices with FEAT_DotProd.
+- Added NEON FMA kernels for the remaining floating-point NNUE layers.
+- Routed AArch64 builds to the appropriate compile-time kernel while retaining the existing x86 AVX2/AVX-VNNI paths and scalar fallback.
+- Added scalar-equivalence tests for NEON pairwise, NEON L1, DotProd L1, and NEON L2/L3, including the signed-byte upper-bound case.
+- Added a manual Android NDK r27c / API 24 workflow that produces separate NEON and DotProd Bionic executables and verifies ELF type, interpreter, 16 KiB PT_LOAD alignment, and actual instructions.
+- Scoped cross-compilation flags to the Android target so host build scripts and proc-macros are not given ARM-only target features.
+
+Files changed
+- .github/workflows/android.yml
+- README.md
+- src/nnue/network.rs
+- src/tests/nnue.rs
+- ANDROID-ARM64-NEON-DOTPROD-CHANGELOG-MYTHOS.txt
+- ANDROID-ARM64-NEON-DOTPROD-VERIFICATION-MYTHOS.md

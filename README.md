@@ -25,6 +25,17 @@ By default the build targets your local CPU (`target-cpu=native` in
 `.cargo/config.toml`), which enables the faster PEXT move-generation path on CPUs
 with BMI2.
 
+## Android ARM64 builds
+
+The manual GitHub Actions workflow at `.github/workflows/android.yml` produces two Android/Bionic AArch64 binaries:
+
+- `mythos-2.0.0-android-arm64-neon` — portable ARM64 NEON; does not require DotProd.
+- `mythos-2.0.0-android-arm64-dotprod` — uses the ARM signed-int8 `SDOT` instruction in the NNUE first layer and requires FEAT_DotProd.
+
+The NNUE first-layer weights are signed `i8`. Its pairwise activation produces input bytes in the range 0–127, so the DotProd kernel can use signed `SDOT` directly without changing the network's arithmetic. The baseline build uses a NEON widening-multiply kernel instead. Both variants use NEON for the pairwise activation and floating-point NNUE layers. The workflow compiles the ARM tests, runs the host correctness suite, checks the ELF architecture and 16 KiB load-segment alignment, and verifies the actual SIMD instructions in each binary.
+
+Use the NEON binary on general AArch64 devices. Use the DotProd binary only on devices whose CPU supports ARM DotProd.
+
 ## Thanks
 
 Mythos leans heavily on the work and generosity of the computer-chess community:
