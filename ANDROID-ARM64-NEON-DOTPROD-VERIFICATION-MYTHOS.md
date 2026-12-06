@@ -4,7 +4,7 @@
 
 The submitted source used AVX2 for the quantized NNUE first layer and optionally AVX-VNNI (`dpbusd`) for unsigned-input × signed-int8-weight accumulation. No AArch64 NEON or ARM DotProd implementation was present.
 
-The NNUE first-layer weights are signed `i8`. The paired activation clamps both accumulators to 0..255 and shifts their product right by 9. Therefore, the generated activation input is bounded by `floor(255 × 255 / 512) = 127`. The result still fits the positive signed-`i8` range (0..=127), so reinterpreting these values as positive `i8` is safe, allowing the DotProd implementation to use signed `SDOT` without an offset/correction term.
+The NNUE first-layer weights are signed `i8`. The paired activation clamps both accumulators to 0..255 and shifts their product right by 9. Therefore, the generated activation input is bounded by `floor(255 × 255 / 512) = 127`. The result fits the positive signed-`i8` range (0..=127), so reinterpreting these values as positive `i8` is safe, allowing the DotProd implementation to use signed `SDOT` without an offset/correction term.
 
 ## Implemented paths
 
@@ -15,22 +15,19 @@ The NNUE first-layer weights are signed `i8`. The paired activation clamps both 
 
 No runtime CPU dispatch is used. The Android workflow builds two separate binaries, and the DotProd binary must only be run on a processor that supports FEAT_DotProd.
 
+## First GitHub Actions run and correction
+
+The initial Android ARM64 NEON/DotProd workflow reached Rust compilation. Its only reported error was the DotProd accumulator initialization calling `vdupq_n_s32(0)` before entering the function's `unsafe` block. Rust requires this target-feature intrinsic to be called inside an unsafe context; enabling `+neon,+dotprod` in Cargo's target flags does not remove that language-level requirement.
+
+The initialization has been moved inside the existing `unsafe` block. No NNUE arithmetic, data layout, activation bounds, or instruction selection was changed by this correction.
+
 ## Checks completed in this workspace
 
-- Parsed `.github/workflows/android.yml` and checked the shell syntax of every `run` block.
-- Compiled an isolated AArch64 Clang probe for the NEON integer and floating-point intrinsics used by the port.
-- Compiled the DotProd probe with `-march=armv8.2-a+dotprod` and inspected the object disassembly; it contains `sdot`.
-- Inspected the layout and bounds of the engine's NNUE int8 weights and activation data against the scalar implementation.
+- Inspected the failing source line against the uploaded Mythos source and the previously prepared ARM port.
+- Confirmed the failure was limited to the DotProd accumulator initialization occurring outside `unsafe`.
+- Applied the minimal source correction and verified the modified source contains the initialization inside the existing `unsafe` block.
+- Preserved the existing full Android workflow, which separately builds NEON and DotProd and checks the resulting ELF and disassembly.
 
-## Checks not completed here
+## Checks still pending
 
-This environment does not have `rustc`, `cargo`, or the Android NDK installed, and it cannot resolve the Rust distribution host. Consequently, the modified Rust crate has **not** been compiled or executed in this workspace, and no Android ELF or DroidFish runtime test has been produced here.
-
-The new GitHub Actions workflow scopes NEON/DotProd compiler flags to `aarch64-linux-android`, keeping ARM-only target features off host build scripts and proc-macros. It is set up to:
-
-1. Run the Mythos host correctness suite.
-2. Cross-compile the AArch64 test harness for NEON and DotProd (compile-only on the x86 runner).
-3. Build the two Android/Bionic binaries using NDK r27c and API 24.
-4. Verify AArch64 PIE output, `/system/bin/linker64`, 16 KiB load-segment alignment, no `libc++_shared.so` dependency, NEON instructions in the baseline build, and an actual `sdot` instruction in the DotProd build.
-
-The first GitHub Actions run is therefore the required Rust/NDK compile gate. After it succeeds, the two artifacts still need separate UCI/DroidFish runtime checks on a NEON-only device and a DotProd-capable device.
+This workspace does not have `rustc`, `cargo`, or the Android NDK installed. Therefore, the corrected Rust crate has not been compiled here. The corrected source must be pushed and the GitHub Actions workflow rerun. A successful CI build still needs separate UCI/DroidFish runtime tests; the DotProd binary must only be run on a FEAT_DotProd-capable processor.
